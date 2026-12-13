@@ -1,0 +1,923 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Chess AI</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<style>
+    body {
+        background: #222;
+        color: white;
+        text-align: center;
+        font-family: Arial;
+    }
+
+    #board {
+        width: 400px;
+        height: 400px;
+        border: 3px solid white;
+        margin: 20px auto;
+    }
+
+    .row {
+        display: flex;
+    }
+
+    .cell {
+        position: relative;
+        width: 50px;
+        height: 50px;
+        background: white;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        font-size: 35px;
+        box-sizing: border-box;
+        border: 1px solid #ddd;
+        color: black;
+        cursor: pointer;
+    }
+
+    .row:nth-child(odd) .cell:nth-child(even),
+    .row:nth-child(even) .cell:nth-child(odd) {
+        background: #b58863;
+    }
+
+    .cell.selected {
+        background: yellow !important;
+    }
+
+    button {
+        padding: 10px 20px;
+        font-size: 16px;
+        cursor: pointer;
+    }
+    #board {
+    position: relative;
+}
+
+.slash-line {
+    position: absolute;
+    background: #ff1010;
+    box-shadow: 0 0 8px red, 0 0 18px #ff0000;
+    z-index: 20;
+    pointer-events: none;
+}
+
+.slash-vertical {
+    top:0;
+    width: 4px;
+    height: 100%;
+    transform: scaleY(0);
+    transform-origin: top;
+    animation: slashDown 0.35s ease-out forwards;
+}
+
+.slash-horizontal {
+    left:0;
+    height: 4px;
+    width: 100%;
+    transform: scaleX(0);
+    transform-origin: left;
+    animation: slashAcross 0.35s ease-out 0.35s forwards;
+}
+
+@keyframes slashDown {
+    to { transform: scaleY(1); }
+}
+
+@keyframes slashAcross {
+    to { transform: scaleX(1); }
+}
+
+.split-piece {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    font-size: 35px;
+    color: black;
+    pointer-events: none;
+    z-index: 10;
+    animation-duration: 0.65s;
+    animation-delay: 0.75s;
+    animation-fill-mode: forwards;
+}
+
+.split-top-left {
+    clip-path: polygon(0 0, 50% 0, 50% 50%, 0 50%);
+    animation-name: splitTopLeft;
+}
+
+.split-top-right {
+    clip-path: polygon(50% 0, 100% 0, 100% 50%, 50% 50%);
+    animation-name: splitTopRight;
+}
+
+.split-bottom-left {
+    clip-path: polygon(0 50%, 50% 50%, 50% 100%, 0 100%);
+    animation-name: splitBottomLeft;
+}
+
+.split-bottom-right {
+    clip-path: polygon(50% 50%, 100% 50%, 100% 100%, 50% 100%);
+    animation-name: splitBottomRight;
+}
+
+@keyframes splitTopLeft {
+    to { transform: translate(-18px, -18px); opacity: 0; }
+}
+
+@keyframes splitTopRight {
+    to { transform: translate(18px, -18px); opacity: 0; }
+}
+
+@keyframes splitBottomLeft {
+    to { transform: translate(-18px, 18px); opacity: 0; }
+}
+
+@keyframes splitBottomRight {
+    to { transform: translate(18px, 18px); opacity: 0; }
+}
+</style>
+</head>
+
+<body>
+
+<h1>Chess AI</h1>
+<p id="status">Your turn!</p>
+
+<div id="board"></div>
+
+<button onclick="resetGame()">New Game</button>
+
+<script>
+
+
+const boardElement = document.getElementById("board");
+const statusText = document.getElementById("status");
+
+const STOCKFISH_FILE = "/static/stockfish-19-lite-single.js";
+
+let stockfish = null;
+let engineReady = false;
+let engineBusy = false;
+
+const symbols = {
+    K: "♔", Q: "♕", R: "♖",
+    B: "♗", N: "♘", P: "♙",
+    k: "♚", q: "♛", r: "♜",
+    b: "♝", n: "♞", p: "♟"
+};
+
+const initial = [
+    "rnbqkbnr",
+    "pppppppp",
+    "........",
+    "........",
+    "........",
+    "........",
+    "PPPPPPPP",
+    "RNBQKBNR"
+];
+
+let board;
+let turn;
+let selected;
+let thinking;
+let gameOver;
+let cells = [];
+
+// =================================
+// STOCKFISH ENGINE
+// =================================
+
+function initStockfish() {
+    if (stockfish) {
+        stockfish.terminate();
+        stockfish = null;
+    }
+
+    engineReady = false;
+    engineBusy = false;
+
+    try {
+        const worker = new Worker(STOCKFISH_FILE);
+        stockfish = worker;
+
+        worker.onmessage = function(event) {
+            if (stockfish !== worker) return;
+
+            const line = event.data;
+
+            if (typeof line !== "string") return;
+
+            if (line === "uciok") {
+                worker.postMessage("isready");
+                return;
+            }
+
+            if (line === "readyok") {
+                engineReady = true;
+
+                if (turn === "b" && thinking && !gameOver) {
+                    blackMove();
+                }
+
+                return;
+            }
+
+            if (line.startsWith("bestmove")) {
+                engineBusy = false;
+
+                const bestMove = line.split(" ")[1];
+
+                if (!bestMove || bestMove === "(none)") {
+                    statusText.textContent =
+                        "AI không tìm được nước đi!";
+                    return;
+                }
+
+                applyStockfishMove(bestMove);
+            }
+        };
+
+        worker.onerror = function(error) {
+            if (stockfish !== worker) return;
+
+            console.error("Stockfish error:", error);
+
+            engineReady = false;
+            engineBusy = false;
+
+            statusText.textContent =
+                "Không thể tải Stockfish!";
+        };
+
+        worker.postMessage("uci");
+
+    } catch (error) {
+        console.error(error);
+
+        statusText.textContent =
+            "Không thể khởi động Stockfish!";
+    }
+}
+
+// =================================
+// RESET GAME
+// =================================
+
+function resetGame() {
+    board = initial.join("").split("");
+
+    const secretStart = Math.random() < 0.05;
+
+    if (secretStart) {
+        board = Array(64).fill(".");
+        board[60] = "K";
+        board[4] = "k";
+    }
+
+    turn = "w";
+    selected = null;
+    thinking = false;
+    gameOver = false;
+
+    statusText.textContent = "Your turn!";
+
+    createBoard();
+    render();
+
+    initStockfish();
+
+    if (secretStart) {
+        startSecretEnding();
+    }
+}
+
+// =================================
+// CREATE BOARD
+// =================================
+
+function createBoard() {
+    boardElement.innerHTML = "";
+    cells = [];
+
+    for (let r = 0; r < 8; r++) {
+        const row = document.createElement("div");
+        row.className = "row";
+
+        for (let c = 0; c < 8; c++) {
+            const index = r * 8 + c;
+
+            const cell = document.createElement("div");
+            cell.className = "cell";
+
+            cell.addEventListener("click", () => {
+                playerClick(index);
+            });
+
+            row.appendChild(cell);
+            cells.push(cell);
+        }
+
+        boardElement.appendChild(row);
+    }
+}
+
+function render() {
+    cells.forEach((cell, i) => {
+        cell.textContent = symbols[board[i]] || "";
+        cell.classList.toggle("selected", selected === i);
+    });
+}
+
+// =================================
+// BASIC FUNCTIONS
+// =================================
+
+function side(piece) {
+    if (!piece || piece === ".") return "";
+
+    return piece === piece.toUpperCase()
+        ? "w"
+        : "b";
+}
+
+function inside(r, c) {
+    return r >= 0 && r < 8 && c >= 0 && c < 8;
+}
+
+function findKing(b, color) {
+    return b.indexOf(color === "w" ? "K" : "k");
+}
+
+// =================================
+// CHECK ATTACKED SQUARE
+// =================================
+
+function attacked(square, color, b) {
+    const row = Math.floor(square / 8);
+    const col = square % 8;
+
+    for (let i = 0; i < 64; i++) {
+        const piece = b[i];
+
+        if (side(piece) !== color) continue;
+
+        const r = Math.floor(i / 8);
+        const c = i % 8;
+
+        const dr = row - r;
+        const dc = col - c;
+        const p = piece.toLowerCase();
+
+        if (p === "p") {
+            const dir = color === "w" ? -1 : 1;
+
+            if (dr === dir && Math.abs(dc) === 1) {
+                return true;
+            }
+        }
+
+        if (p === "n") {
+            if (
+                (Math.abs(dr) === 2 && Math.abs(dc) === 1) ||
+                (Math.abs(dr) === 1 && Math.abs(dc) === 2)
+            ) {
+                return true;
+            }
+        }
+
+        if (p === "k") {
+            if (
+                Math.abs(dr) <= 1 &&
+                Math.abs(dc) <= 1 &&
+                (dr !== 0 || dc !== 0)
+            ) {
+                return true;
+            }
+        }
+
+        let directions = [];
+
+        if (p === "r" || p === "q") {
+            directions.push(
+                [-1,0], [1,0],
+                [0,-1], [0,1]
+            );
+        }
+
+        if (p === "b" || p === "q") {
+            directions.push(
+                [-1,-1], [-1,1],
+                [1,-1], [1,1]
+            );
+        }
+
+        for (const [vr, vc] of directions) {
+            let rr = r + vr;
+            let cc = c + vc;
+
+            while (inside(rr, cc)) {
+                if (rr === row && cc === col) {
+                    return true;
+                }
+
+                if (b[rr * 8 + cc] !== ".") {
+                    break;
+                }
+
+                rr += vr;
+                cc += vc;
+            }
+        }
+    }
+
+    return false;
+}
+
+// =================================
+// GENERATE BASIC MOVES
+// =================================
+
+function pseudoMoves(from, b) {
+    const piece = b[from];
+
+    if (!piece || piece === ".") return [];
+
+    const color = side(piece);
+    const p = piece.toLowerCase();
+
+    const row = Math.floor(from / 8);
+    const col = from % 8;
+
+    const moves = [];
+
+    function add(r, c) {
+        if (!inside(r, c)) return false;
+
+        const to = r * 8 + c;
+
+        if (side(b[to]) === color) return false;
+
+        if (b[to] === (color === "w" ? "k" : "K")) {
+            return false;
+        }
+
+        moves.push(to);
+
+        return b[to] === ".";
+    }
+
+    // PAWN
+
+    if (p === "p") {
+        const dir = color === "w" ? -1 : 1;
+        const start = color === "w" ? 6 : 1;
+
+        const nextRow = row + dir;
+
+        if (
+            inside(nextRow, col) &&
+            b[nextRow * 8 + col] === "."
+        ) {
+            moves.push(nextRow * 8 + col);
+
+            const doubleRow = row + dir * 2;
+
+            if (
+                row === start &&
+                b[doubleRow * 8 + col] === "."
+            ) {
+                moves.push(doubleRow * 8 + col);
+            }
+        }
+
+        for (const dc of [-1, 1]) {
+            const r = row + dir;
+            const c = col + dc;
+
+            if (!inside(r, c)) continue;
+
+            const to = r * 8 + c;
+
+            if (
+                side(b[to]) !== "" &&
+                side(b[to]) !== color &&
+                b[to] !== (color === "w" ? "k" : "K")
+            ) {
+                moves.push(to);
+            }
+        }
+    }
+
+    // KNIGHT
+
+    if (p === "n") {
+        const jumps = [
+            [-2,-1], [-2,1],
+            [-1,-2], [-1,2],
+            [1,-2], [1,2],
+            [2,-1], [2,1]
+        ];
+
+        for (const [dr, dc] of jumps) {
+            add(row + dr, col + dc);
+        }
+    }
+
+    // KING
+
+    if (p === "k") {
+        for (let dr = -1; dr <= 1; dr++) {
+            for (let dc = -1; dc <= 1; dc++) {
+                if (dr !== 0 || dc !== 0) {
+                    add(row + dr, col + dc);
+                }
+            }
+        }
+    }
+
+    // ROOK, BISHOP, QUEEN
+
+    let directions = [];
+
+    if (p === "r" || p === "q") {
+        directions.push(
+            [-1,0], [1,0],
+            [0,-1], [0,1]
+        );
+    }
+
+    if (p === "b" || p === "q") {
+        directions.push(
+            [-1,-1], [-1,1],
+            [1,-1], [1,1]
+        );
+    }
+
+    for (const [dr, dc] of directions) {
+        let r = row + dr;
+        let c = col + dc;
+
+        while (inside(r, c)) {
+            if (!add(r, c)) break;
+
+            r += dr;
+            c += dc;
+        }
+    }
+
+    return moves;
+}
+
+// =================================
+// MAKE MOVE
+// =================================
+
+function makeMove(b, from, to) {
+    const copy = [...b];
+
+    let piece = copy[from];
+
+    copy[from] = ".";
+
+    if (piece === "P" && to < 8) {
+        piece = "Q";
+    }
+
+    if (piece === "p" && to >= 56) {
+        piece = "q";
+    }
+
+    copy[to] = piece;
+
+    return copy;
+}
+
+// =================================
+// LEGAL MOVES
+// =================================
+
+function legalMoves(color) {
+    const moves = [];
+
+    for (let from = 0; from < 64; from++) {
+        if (side(board[from]) !== color) continue;
+
+        const possible = pseudoMoves(from, board);
+
+        for (const to of possible) {
+            const next = makeMove(board, from, to);
+
+            const king = findKing(next, color);
+
+            if (
+                king !== -1 &&
+                !attacked(
+                    king,
+                    color === "w" ? "b" : "w",
+                    next
+                )
+            ) {
+                moves.push([from, to]);
+            }
+        }
+    }
+
+    return moves;
+}
+
+// =================================
+// CONVERT BOARD TO FEN
+// =================================
+
+function boardToFEN() {
+    let fen = "";
+
+    for (let r = 0; r < 8; r++) {
+        let empty = 0;
+
+        for (let c = 0; c < 8; c++) {
+            const piece = board[r * 8 + c];
+
+            if (piece === ".") {
+                empty++;
+            } else {
+                if (empty > 0) {
+                    fen += empty;
+                    empty = 0;
+                }
+
+                fen += piece;
+            }
+        }
+
+        if (empty > 0) {
+            fen += empty;
+        }
+
+        if (r !== 7) {
+            fen += "/";
+        }
+    }
+
+    // Game hiện tại không hỗ trợ nhập thành
+    // hoặc bắt tốt qua đường.
+
+    return fen + " b - - 0 1";
+}
+
+// =================================
+// APPLY STOCKFISH MOVE
+// =================================
+
+function applyStockfishMove(uciMove) {
+    if (turn !== "b" || gameOver) return;
+
+    const fromFile = uciMove.charCodeAt(0) - 97;
+    const fromRank = 8 - Number(uciMove[1]);
+
+    const toFile = uciMove.charCodeAt(2) - 97;
+    const toRank = 8 - Number(uciMove[3]);
+
+    const from = fromRank * 8 + fromFile;
+    const to = toRank * 8 + toFile;
+
+    if (
+        from < 0 || from >= 64 ||
+        to < 0 || to >= 64 ||
+        side(board[from]) !== "b"
+    ) {
+        statusText.textContent =
+            "Stockfish returned an invalid move!";
+        return;
+    }
+
+    const moves = legalMoves("b");
+
+    const valid = moves.some(
+        move => move[0] === from && move[1] === to
+    );
+
+    if (!valid) {
+        statusText.textContent =
+            "Stockfish move is not supported!";
+        return;
+    }
+
+    board = makeMove(board, from, to);
+
+    finishTurn();
+}
+
+// =================================
+// SECRET ENDING
+// =================================
+
+function checkSecretEnding() {
+    const pieces = board.filter(p => p !== ".");
+
+    return (
+        pieces.length === 2 &&
+        board.includes("K") &&
+        board.includes("k")
+    );
+}
+
+function startSecretEnding() {
+    gameOver = true;
+    thinking = false;
+    selected = null;
+
+    const whiteKing = board.indexOf("K");
+
+    if (whiteKing === -1) return;
+
+    const row = Math.floor(whiteKing / 8);
+    const col = whiteKing % 8;
+
+    const whiteCell = cells[whiteKing];
+
+    statusText.textContent = "THE FINAL SLASH...";
+
+    const vertical = document.createElement("div");
+    vertical.className = "slash-line slash-vertical";
+    vertical.style.left = (col * 50 + 25) + "px";
+
+    const horizontal = document.createElement("div");
+    horizontal.className = "slash-line slash-horizontal";
+    horizontal.style.top = (row * 50 + 25) + "px";
+
+    boardElement.appendChild(vertical);
+    boardElement.appendChild(horizontal);
+
+    const parts = [
+        "split-top-left",
+        "split-top-right",
+        "split-bottom-left",
+        "split-bottom-right"
+    ];
+
+    whiteCell.textContent = "";
+
+    parts.forEach(part => {
+        const piece = document.createElement("span");
+
+        piece.className = "split-piece " + part;
+        piece.textContent = symbols.K;
+
+        whiteCell.appendChild(piece);
+    });
+
+    setTimeout(() => {
+        board[whiteKing] = ".";
+
+        vertical.remove();
+        horizontal.remove();
+
+        render();
+
+        statusText.textContent =
+            "Tại sao hàng ngàn năm phát triển, ta vẫn không bằng ngươi?";
+    }, 1700);
+}
+
+// =================================
+// FINISH TURN
+// =================================
+
+function finishTurn() {
+    const next = turn === "w" ? "b" : "w";
+
+    turn = next;
+
+    if (checkSecretEnding()) {
+        startSecretEnding();
+        return;
+    }
+
+    const moves = legalMoves(next);
+
+    if (moves.length === 0) {
+        const king = findKing(board, next);
+
+        const inCheck = king !== -1 &&
+            attacked(
+                king,
+                next === "w" ? "b" : "w",
+                board
+            );
+
+        gameOver = true;
+        thinking = false;
+
+        statusText.textContent = inCheck
+            ? (next === "w" ? "Black wins!" : "White wins!")
+            : "Draw!";
+
+        selected = null;
+        render();
+
+        return;
+    }
+
+    selected = null;
+
+    thinking = next === "b";
+
+    render();
+
+    statusText.textContent = next === "w"
+        ? "Your turn!"
+        : "AI is thinking...";
+
+    if (next === "b") {
+        setTimeout(blackMove, 300);
+    }
+}
+
+// =================================
+// PLAYER MOVE
+// =================================
+
+function playerClick(index) {
+    if (turn !== "w" || thinking || gameOver) {
+        return;
+    }
+
+    if (selected === null) {
+        if (side(board[index]) === "w") {
+            selected = index;
+            render();
+        }
+
+        return;
+    }
+
+    if (side(board[index]) === "w") {
+        selected = index;
+        render();
+        return;
+    }
+
+    const moves = legalMoves("w");
+
+    const found = moves.find(
+        move =>
+            move[0] === selected &&
+            move[1] === index
+    );
+
+    if (!found) return;
+
+    board = makeMove(board, found[0], found[1]);
+
+    finishTurn();
+}
+
+// =================================
+// STOCKFISH AI
+// =================================
+
+function blackMove() {
+    if (turn !== "b" || gameOver || !thinking) {
+        return;
+    }
+
+    if (!stockfish) {
+        statusText.textContent =
+            "Stockfish is unavailable!";
+        return;
+    }
+
+    if (!engineReady) {
+        statusText.textContent =
+            "Stockfish is loading...";
+        return;
+    }
+
+    if (engineBusy) return;
+
+    const fen = boardToFEN();
+
+    engineBusy = true;
+
+    stockfish.postMessage("position fen " + fen);
+    stockfish.postMessage("go depth 10");
+}
+
+// =================================
+// START GAME
+// =================================
+
+resetGame();
+
+</script>
+
+</body>
+</html>
